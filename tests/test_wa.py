@@ -528,32 +528,46 @@ class SendTest(unittest.TestCase):
         return subprocess.run([sys.executable, WA] + list(args), env=env, capture_output=True,
                               text=True, cwd=self.tmp.name, timeout=30)
 
-    def in_process(self, argv, wrote=None, gap_stamp=False, works="return", empties=True):
-        """Run wa.main with WhatsApp's window replaced by a stand-in.
+    def in_process(self, argv, wrote=None, gap_stamp=False, works="return", empties=True,
+                   lag=0, linked=None):
+        """Run wa.main with WhatsApp's window replaced by a stand-in, on a fake clock.
 
         works names the action that sends: "button", "return", "front" or None.
         wrote=(session pk, text) is the row WhatsApp writes when it sends. empties=False
-        keeps the text in the composer even after a send. Returns calls: each action taken.
+        keeps the text in the composer even after a send. lag is how many seconds WhatsApp
+        takes to write that row and let go of the text. linked=(session pk, text) is a row
+        another of the user's devices writes while the chat opens. time.sleep moves the
+        clock, so a wait costs no real time. Returns calls: each action taken.
         """
         wa = load_wa()
-        wa.READBACK_WAIT, wa.SETTLE_WAIT = 0.3, 0.1
-        calls, state = [], {"held": True, "front": False}
+        clock = [time.time()]
+        calls, state = [], {"held": True, "front": False, "due": None}
 
-        def write_row():
-            state["held"] = not empties
-            if wrote:
-                db = sqlite3.connect(self.db)
-                db.execute("INSERT INTO ZWAMESSAGE (Z_PK, ZCHATSESSION, ZISFROMME, ZMESSAGETYPE, "
-                           "ZMESSAGEDATE, ZTEXT) VALUES (100, ?, 1, 0, ?, ?)",
-                           [wrote[0], ago(0), wrote[1]])
-                db.commit()
-                db.close()
+        def insert(pk, session, text):
+            db = sqlite3.connect(self.db)
+            db.execute("INSERT INTO ZWAMESSAGE (Z_PK, ZCHATSESSION, ZISFROMME, ZMESSAGETYPE, "
+                       "ZMESSAGEDATE, ZTEXT) VALUES (?, ?, 1, 0, ?, ?)",
+                       [pk, session, ago(0), text])
+            db.commit()
+            db.close()
+
+        def sleep(seconds):
+            clock[0] += seconds
+            if state["due"] is not None and clock[0] >= state["due"]:
+                state["due"] = None
+                state["held"] = not empties
+                if wrote:
+                    insert(100, *wrote)
+
+        def sends():
+            state["due"] = clock[0] + lag
+            sleep(0)
 
         class FakeAX:
             def press(self, el):
                 calls.append("button")
                 if works == "button":
-                    write_row()
+                    sends()
                 return True
 
             def focus(self, el):
@@ -562,14 +576,20 @@ class SendTest(unittest.TestCase):
             def return_key(self, pid):
                 calls.append("front" if state["front"] else "return")
                 if works == calls[-1]:
-                    write_row()
+                    sends()
 
         def fake_open(target, text):
             calls.append("open " + (target["phone"] or target["jid"]))
+            if linked:
+                insert(50, *linked)
             return FakeAX(), 1, "composer", "button"
 
         def fake_find(ax, pid, text):
             return ("composer" if state["held"] else None), "button", [], None
+
+        def fake_fill(ax, el, pid, text):
+            calls.append("fill %r" % text)
+            state["held"] = bool(text)
 
         real_run = subprocess.run
 
@@ -585,10 +605,17 @@ class SendTest(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, self.env), \
                 unittest.mock.patch.object(wa, "open_chat", fake_open), \
                 unittest.mock.patch.object(wa, "find_composer", fake_find), \
+                unittest.mock.patch.object(wa, "fill", fake_fill), \
+                unittest.mock.patch.object(wa, "send_button",
+                                           lambda ax, pid: "button" if state["held"] else None), \
                 unittest.mock.patch.object(wa.subprocess, "run", fake_run), \
-                unittest.mock.patch.object(wa.time, "sleep", lambda s: None), \
+                unittest.mock.patch.object(wa.time, "sleep", sleep), \
+                unittest.mock.patch.object(wa.time, "time", lambda: clock[0]), \
                 unittest.mock.patch("sys.stdout", out), unittest.mock.patch("sys.stderr", err):
-            code = wa.main(argv)
+            try:
+                code = wa.main(argv)
+            except SystemExit as e:  # argparse refuses the arguments
+                code = e.code
         printed = "".join(c.args[0] for c in out.write.call_args_list)
         errors = "".join(c.args[0] for c in err.write.call_args_list)
         return code, printed, errors, calls
@@ -693,8 +720,8 @@ class SendTest(unittest.TestCase):
         self.assertIn("ZISACTIVE", p.stderr)
 
     def group_window(self, wa, pages=(("Team Lunch",),), page=0, draft="", takes_text=True,
-                     back_lost=False, opens=None, switch_after_fill=False, garble=False, lands_in=2,
-                     open_now=None):
+                     back_lost=False, opens=None, switch_after_fill=False, garble=False,
+                     lands_in=2, open_now=None, sends=True):
         """WhatsApp 27.1's window as wa sees it through Accessibility, for a group send.
 
         The chat list shows one page of rows at a time, labelled as WhatsApp does: direction
@@ -704,9 +731,9 @@ class SendTest(unittest.TestCase):
         takes_text is False. With back_lost, every key is lost until WhatsApp is brought to
         the front, as on a real Mac some days. opens names the chat a row press really opens. switch_after_fill opens
         another chat once the text is in. garble makes Delete eat a real character too.
-        Return sends what WhatsApp holds, as a row in chat session lands_in. open_now names
-        the chat already open: its header says so, and its row is plain text, as WhatsApp
-        shows the open chat.
+        Return sends what WhatsApp holds, as a row in chat session lands_in, unless sends is
+        False. open_now names the chat already open: its header says so, and its row is
+        plain text, as WhatsApp shows the open chat.
         Returns (fake AX, calls, composer).
         """
         calls, state, test = [], {"model": draft, "page": page, "front": False}, self
@@ -787,7 +814,7 @@ class SendTest(unittest.TestCase):
 
             def return_key(self, pid):
                 calls.append("return")
-                if state["model"]:
+                if sends and state["model"]:
                     db = sqlite3.connect(test.db)
                     db.execute("INSERT INTO ZWAMESSAGE (Z_PK, ZCHATSESSION, ZISFROMME, "
                                "ZMESSAGETYPE, ZMESSAGEDATE, ZTEXT) VALUES (100, ?, 1, 0, ?, ?)",
@@ -938,8 +965,8 @@ class SendTest(unittest.TestCase):
 
     def test_send_confirms_by_reading_the_message_back(self):
         code, out, err, calls = self.in_process(
-            ["send", "Alice Smith", "--text", "Hello  there", "--yes", "--json"],
-            wrote=(1, "Hello there"))
+            ["send", "Alice Smith", "--text", "Hello  there\n", "--yes", "--json"],
+            wrote=(1, "Hello  there"))
         self.assertEqual(code, 0, err)
         got = json.loads(out)
         self.assertEqual((got["sent"], got["confirmed"], got["id"]), (True, True, 100))
@@ -958,19 +985,89 @@ class SendTest(unittest.TestCase):
             self.assertEqual(code, 0, err)
             self.assertEqual(calls[1:], want)
 
-    def test_nothing_works_is_exit_1_with_nothing_sent(self):
+    def test_nothing_works_is_exit_1_and_the_box_is_emptied(self):
         code, _, err, calls = self.in_process(["send", "+6611111111", "--text", "hi", "--yes"],
                                               works=None)
         self.assertEqual(code, 1)
-        self.assertEqual(calls[1:], ["return", "button", "front"])
+        self.assertEqual(calls[1:], ["return", "button", "front", "fill ''"])
         self.assertIn("Nothing was sent", err)
+        self.assertIn("wa emptied the message box", err)
         self.assertFalse(os.path.exists(os.path.join(self.home, ".wa", "last-send")))
 
-    def test_never_presses_twice_once_the_message_is_in_the_database(self):
+    def test_text_never_waits_in_a_group_box_after_every_press_fails(self):
+        wa = load_wa()
+        ax, calls, composer = self.group_window(wa, sends=False)
+        code, _, err = self.group_main(wa, ax, ["send", "Team Lunch", "--text", "hi all", "--yes"])
+        self.assertEqual(code, 1, err)
+        self.assertIn("wa emptied the message box", err)
+        self.assertEqual(calls[-2:], ["set ' '", "key 51"])
+        self.assertFalse(composer["AXValue"])
+        self.assertIsNone(wa.send_button(ax, 1))  # WhatsApp let go of the text too
+
+    def test_a_row_while_the_box_keeps_the_text_is_exit_5_with_one_press(self):
         code, _, err, calls = self.in_process(["send", "+6611111111", "--text", "hi", "--yes"],
                                               wrote=(1, "hi"), empties=False)
+        self.assertEqual(code, 5, err)
+        self.assertEqual(calls[1:], ["return", "fill ''"])
+        self.assertIn("still holds the text", err)
+        self.assertTrue(os.path.exists(os.path.join(self.home, ".wa", "last-send")))
+
+    def test_a_slow_send_is_never_pressed_twice(self):
+        # WhatsApp takes 5 s to write the row and let go of the text, longer than one look.
+        code, out, err, calls = self.in_process(
+            ["send", "+6611111111", "--text", "hi", "--yes", "--json"], wrote=(1, "hi"), lag=5)
         self.assertEqual(code, 0, err)
         self.assertEqual(calls[1:], ["return"])
+        self.assertEqual(json.loads(out)["id"], 100)
+
+    def test_a_message_from_another_device_is_not_taken_for_wa_send(self):
+        # The user sends the same text from their phone while wa opens the chat, and
+        # WhatsApp for Mac sends nothing.
+        code, _, err, calls = self.in_process(["send", "+6611111111", "--text", "hi", "--yes"],
+                                              works=None, linked=(1, "hi"))
+        self.assertEqual(code, 1, err)
+        self.assertEqual(calls[1:], ["return", "button", "front", "fill ''"])
+        self.assertIn("Nothing was sent", err)
+
+    def test_read_back_and_composer_need_the_exact_text(self):
+        code, _, err, _ = self.in_process(["send", "+6611111111", "--text", "hi\nall", "--yes"],
+                                          wrote=(1, "hi all"))
+        self.assertEqual(code, 5, err)
+        self.assertIn("not in the database", err)
+        wa = load_wa()
+
+        class Box:
+            def __init__(self, value):
+                self.el = {"AXRole": "AXTextArea", "AXValue": value}
+
+            def app(self, pid):
+                return {"AXFocusedUIElement": self.el, "AXWindows": []}
+
+            def get(self, el, attr):
+                return el.get(attr)
+        self.assertIsNone(wa.find_composer(Box("hi all"), 1, "hi\nall")[0])
+        self.assertIsNone(wa.find_composer(Box("hi  all"), 1, "hi all")[0])
+        box = Box("hi\r\nall ")
+        self.assertIs(wa.find_composer(box, 1, " hi\nall")[0], box.el)
+
+    def test_yes_must_be_spelled_out(self):
+        for flag in ("--y", "--ye"):
+            code, _, _, calls = self.in_process(["send", "+6611111111", "--text", "hi", flag])
+            self.assertEqual((code, calls), (2, []), flag)
+
+    def test_a_send_already_running_blocks_a_second_one(self):
+        import fcntl
+        os.makedirs(os.path.join(self.home, ".wa"))
+        with open(os.path.join(self.home, ".wa", "last-send.lock"), "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            code, _, err, calls = self.in_process(["send", "+6611111111", "--text", "hi", "--yes"])
+            self.assertEqual((code, calls), (2, []))
+            self.assertIn("another wa send", err)
+        code, _, err, _ = self.in_process(["send", "+6611111111", "--text", "hi", "--yes"],
+                                          wrote=(1, "hi"))
+        self.assertEqual(code, 0, err)
+        with open(os.path.join(self.home, ".wa", "last-send.lock"), "a") as after:
+            fcntl.flock(after, fcntl.LOCK_EX | fcntl.LOCK_NB)  # wa let go of the lock
 
     def test_check_opens_the_chat_and_presses_nothing(self):
         wa = load_wa()

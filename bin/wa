@@ -27,6 +27,7 @@ https://github.com/evoleinik/wa
 """
 import argparse
 import base64
+import fcntl
 import json
 import os
 import re
@@ -41,7 +42,7 @@ from datetime import datetime
 
 DEFAULT_DB = os.path.expanduser(
     "~/Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite")
-VERSION = "2026.12.16.1"
+VERSION = "2026.12.16.2"
 HOST = os.environ.get("WA_HOST")  # SSH host of the Mac; unset means read locally
 # Path of wa-launch on the Mac. wa-launch also sets it for the wa it runs, so hints name it.
 LAUNCHER = os.environ.get("WA_LAUNCHER")
@@ -451,13 +452,18 @@ SEND_GAP = 60  # seconds between two sends, so wa never sends from a loop
 SEND_STAMP = "~/.wa/last-send"  # on the machine that runs wa, never under wa-launch
 UI_WAIT = 15  # seconds to wait for the chat to open
 READBACK_WAIT = 20  # seconds to wait for the sent message to reach the database
-SETTLE_WAIT = 3  # seconds after each press before wa tries the next way
+SETTLE_WAIT = 3  # seconds for WhatsApp to take the text into a group's message box
 AX_FIX = ("on the Mac, System Settings > Privacy & Security > Accessibility: add %s"
           % (LAUNCHER or "your terminal app"))
 
 
 def norm(text):
     return " ".join((text or "").split())
+
+
+def body(text):
+    """A message as wa compares it: exact, except line-break style and space at both ends."""
+    return re.sub(r"\r\n?|\u2028", "\n", text or "").strip()
 
 
 def phone_digits(s):
@@ -697,7 +703,7 @@ def ancestors(ax, el):
 
 def is_composer(ax, el, want):
     value = ax.get(el, "AXValue")
-    return (isinstance(value, str) and norm(value) == want
+    return (isinstance(value, str) and body(value) == want
             and ax.get(el, "AXRole") in ("AXTextArea", "AXTextField"))
 
 
@@ -708,7 +714,7 @@ def find_composer(ax, pid, text):
     Otherwise every window is walked. buttons lists button labels for the failure message.
     It never collects message text, except a WhatsApp line that refuses the number.
     """
-    want, app = norm(text), ax.app(pid)
+    want, app = body(text), ax.app(pid)
     focused = ax.get(app, "AXFocusedUIElement")
     if focused and not isinstance(focused, (str, list)) and is_composer(ax, focused, want):
         return focused, nearest_send(ax, ancestors(ax, focused)), [], None
@@ -888,7 +894,7 @@ def open_chat(target, text):
         deadline = time.time() + SETTLE_WAIT
         while time.time() < deadline:
             button = send_button(ax, pid)
-            if button and is_composer(ax, composer, norm(text)) and group_is_open(ax, pid, key):
+            if button and is_composer(ax, composer, body(text)) and group_is_open(ax, pid, key):
                 return ax, pid, composer, button
             time.sleep(0.5)
         left = ""
@@ -927,26 +933,45 @@ def open_chat(target, text):
                "open WhatsApp for Mac, check it is signed in, then rerun")
 
 
-def press_send(target, text, after_pk):
-    """Send the text in the open chat. Returns (how, row) once the composer let go of it.
+def press_send(target, text):
+    """Send the text in the open chat. Returns (how, row): the way that sent, and its row.
 
-    Tries the gentlest way first, and checks after each try that the message is not
-    already in the database and the composer still holds the text, so it never sends
-    twice. 1. Press Return in WhatsApp only. 2. Press the Send button. 3. Bring WhatsApp
-    to the front, then press Return in WhatsApp only.
+    Tries the gentlest way first. 1. Press Return in WhatsApp only. 2. Press the Send
+    button. 3. Bring WhatsApp to the front, then press Return in WhatsApp only. After each
+    press it waits up to READBACK_WAIT, the wait that ends in exit 5, for the message to
+    reach the database and the box to let go of the text. It presses again only when
+    neither happened, so a slow send is never sent twice. Only a row written after the
+    chat opened counts, so a message the user sends from another device meanwhile is
+    never taken for wa's. When no press sends, it empties the box, so the text cannot go
+    out later by accident.
     """
     ax, pid, composer, button = open_chat(target, text)
     key = group_key(target["name"]) if target["group"] else None
+    after = newest_message()
+    check = "wa read %s -n 3" % shlex.quote(target["phone"] or target["jid"])
 
     def ready():
         """The text still waits in the box, and for a group, the group is still open."""
         return bool(find_composer(ax, pid, text)[0]) and (key is None or group_is_open(ax, pid, key))
 
-    def settled():
-        row = read_back(after_pk, target, text, wait=SETTLE_WAIT)
-        if row:
-            return row
-        return None if find_composer(ax, pid, text)[0] else "composer empty"
+    def outcome():
+        """(row or None, whether the box still holds the text) once both are known."""
+        deadline = time.time() + READBACK_WAIT
+        while True:
+            row = sent_row(after, target, text)
+            held = bool(find_composer(ax, pid, text)[0])
+            if (row and not held) or time.time() >= deadline:
+                return row, held
+            time.sleep(1)
+
+    def empty():
+        """Empty the box that still holds the text. A sentence for the error message."""
+        box = find_composer(ax, pid, text)[0]
+        if box and (key is None or group_is_open(ax, pid, key)):
+            fill(ax, box, pid, "")
+        if find_composer(ax, pid, text)[0] or send_button(ax, pid):
+            return " The text may still wait in WhatsApp's message box: delete it there."
+        return " wa emptied the message box."
 
     def via_return(front):
         if front:
@@ -967,40 +992,50 @@ def press_send(target, text, after_pk):
     for how, act in tries:
         if not ready():
             raise Fail(1, "the chat with the message is no longer open in WhatsApp, so wa "
-                       "stopped. Nothing was sent.", "check with wa read %s -n 3, then rerun"
-                       % shlex.quote(target["phone"] or target["jid"]))
+                       "stopped. Nothing was sent.", "check with %s, then rerun" % check)
         if not act():
             continue
-        got = settled()
-        if got:
-            return how, (got if isinstance(got, dict) else None)
+        row, held = outcome()
+        if not held:
+            return how, row
+        if row:
+            raise Fail(5, "a message with this text reached %s, but WhatsApp still holds the "
+                       "text in its message box, so that message may have come from another "
+                       "of your devices.%s" % (row["chat"], empty()),
+                       "check the chat yourself: " + check)
     raise Fail(1, "WhatsApp did not send on the Send button or the Return key. Nothing was "
-               "sent; the text is waiting in the chat.",
-               "press Send in WhatsApp yourself, or report it at " + ISSUES)
+               "sent.%s" % empty(), "send it in WhatsApp yourself, or report it at " + ISSUES)
 
 
-def read_back(after_pk, target, text, wait=None):
-    """The sent message's row once it is in the database, or None after READBACK_WAIT.
+def newest_message():
+    db = connect(os.environ.get("WA_DB", DEFAULT_DB))
+    try:
+        return db.execute("SELECT coalesce(max(Z_PK), 0) FROM ZWAMESSAGE").fetchone()[0]
+    finally:
+        db.close()
 
-    It opens the database again on every try. A connection opened while WhatsApp was quit
+
+def sent_row(after_pk, target, text):
+    """The first message from me after after_pk that holds exactly text, or None.
+
+    It opens the database again on every call. A connection opened while WhatsApp was quit
     reads a frozen snapshot, and the URL may have just started WhatsApp.
     """
-    want = norm(text)
-    deadline = time.time() + (READBACK_WAIT if wait is None else wait)
-    sql = ("SELECT m.Z_PK, m.ZMESSAGEDATE, s.ZCONTACTJID, s.ZPARTNERNAME, m.ZTEXT "
-           "FROM ZWAMESSAGE m JOIN ZWACHATSESSION s ON s.Z_PK = m.ZCHATSESSION "
-           "WHERE m.Z_PK > ? AND m.ZISFROMME = 1 ORDER BY m.Z_PK")
-    while time.time() < deadline:
-        db = connect(os.environ.get("WA_DB", DEFAULT_DB))
-        rows = db.execute(sql, [after_pk]).fetchall()
+    want = body(text)
+    db = connect(os.environ.get("WA_DB", DEFAULT_DB))
+    try:
+        rows = db.execute("SELECT m.Z_PK, m.ZMESSAGEDATE, s.ZCONTACTJID, s.ZPARTNERNAME, m.ZTEXT "
+                          "FROM ZWAMESSAGE m JOIN ZWACHATSESSION s ON s.Z_PK = m.ZCHATSESSION "
+                          "WHERE m.Z_PK > ? AND m.ZISFROMME = 1 ORDER BY m.Z_PK",
+                          [after_pk]).fetchall()
+    finally:
         db.close()
-        for pk, date, jid, name, body in rows:
-            if norm(body) == want:
-                return {"id": pk, "time": iso_time(date), "jid": jid,
-                        "chat": clean(name or user_part(jid)),
-                        "same_chat": jid == target["jid"]
-                        or (not target["group"] and (jid or "").endswith("@lid"))}
-        time.sleep(1)
+    for pk, date, jid, name, got in rows:
+        if body(got) == want:
+            return {"id": pk, "time": iso_time(date), "jid": jid,
+                    "chat": clean(name or user_part(jid)),
+                    "same_chat": jid == target["jid"]
+                    or (not target["group"] and (jid or "").endswith("@lid"))}
     return None
 
 
@@ -1013,9 +1048,7 @@ def cmd_send(db, a):
     if not a.yes:
         return out, lambda o: "To:   %s\nText: %s" % (
             to_label(o), "\n      ".join(clean(line) for line in o["text"].split("\n")))
-    after = db.execute("SELECT coalesce(max(Z_PK), 0) FROM ZWAMESSAGE").fetchone()[0]
-    how, got = press_send(target, text, after)
-    got = got or read_back(after, target, text)
+    how, got = press_send(target, text)
     if not got or not got["same_chat"]:
         where = "it is not in the database after %ds" % READBACK_WAIT if not got else \
             "it showed up in %s (%s), not %s" % (got["chat"], clean(got["jid"]), target["jid"])
@@ -1054,21 +1087,28 @@ def send_guard(a, as_json):
     if not a.yes:
         return None, forward
     stamp = os.path.expanduser(SEND_STAMP)
+    os.makedirs(os.path.dirname(stamp), exist_ok=True)
+    lock = open(stamp + ".lock", "a")  # held until main ends, so two sends never overlap
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        raise Fail(2, "another wa send is running. wa sends one message at a time.",
+                   "wait for it to finish, then rerun")
     try:
         ago = time.time() - os.path.getmtime(stamp)
     except OSError:
         ago = None
     if ago is not None and 0 <= ago < SEND_GAP:
+        lock.close()
         raise Fail(2, "wa sent a message %ds ago. It sends one message at a time and never "
                    "from a loop." % ago, "wait %ds, then rerun" % (SEND_GAP - ago + 1))
-    return stamp, forward
+    return (stamp, lock), forward
 
 
 def mark_sent(stamp):
-    if stamp:
-        os.makedirs(os.path.dirname(stamp), exist_ok=True)
-        with open(stamp, "w") as f:
-            f.write(datetime.now().astimezone().isoformat(timespec="seconds") + "\n")
+    with open(stamp, "w") as f:
+        f.write(datetime.now().astimezone().isoformat(timespec="seconds") + "\n")
 
 
 def hint(what, tries):
@@ -1200,6 +1240,8 @@ def build_parser():
                    help="open the chat with the text and find Send, but send nothing")
     sub.add_parser("status", parents=[common], help="check access and schema, print counts")
     sub.add_parser("usage", parents=[common], help="30-day stats from this machine's usage log")
+    for parser in (p, *sub.choices.values()):
+        parser.allow_abbrev = False  # --y or --ye must never pass for --yes
     return p
 
 
@@ -1275,10 +1317,10 @@ def main(argv):
     # Full Disk Access error names the fix. Off a Mac, WA_HOST is the only way in.
     local = (os.environ.get("WA_LOCAL") == "1" or "WA_DB" in os.environ
              or os.path.exists(path) or (not HOST and sys.platform == "darwin"))
-    start, stamp, result = time.time(), None, {}
+    start, guard, result = time.time(), None, {}
     try:
         if a.cmd == "send" and not os.environ.get("WA_LOCAL"):
-            stamp, forward = send_guard(a, as_json)  # the machine you typed wa send on
+            guard, forward = send_guard(a, as_json)  # the machine you typed wa send on
         if local:
             db = connect(path)
             try:
@@ -1290,7 +1332,8 @@ def main(argv):
         elif HOST and a.cmd == "media":
             code = fetch_remote_media(a, HOST, timeout, as_json)
         elif HOST and a.cmd == "send":
-            code = run_remote(forward, HOST, max(timeout, UI_WAIT + READBACK_WAIT + 30))
+            # Open the chat, then up to three presses that each wait READBACK_WAIT.
+            code = run_remote(forward, HOST, max(timeout, UI_WAIT + 3 * READBACK_WAIT + 30))
         elif HOST:
             code = run_remote(argv, HOST, timeout)
         else:
@@ -1308,12 +1351,14 @@ def main(argv):
         print("Try: report it at " + ISSUES, file=sys.stderr)
         code = 4
     if a.cmd == "send" and not os.environ.get("WA_LOCAL"):
-        if code in (0, 5) and stamp:
-            mark_sent(stamp)  # 5 may have sent, so it counts toward the gap too
+        if code in (0, 5) and guard:
+            mark_sent(guard[0])  # 5 may have sent, so it counts toward the gap too
         elif code == 0 and not a.check:
             sys.stdout.flush()
             print("Not sent. To send it: " + shlex.join(yes_command(argv, a.to, result)),
                   file=sys.stderr)
+    if guard:
+        guard[1].close()  # lets the next wa send in
     log_usage(a.cmd, code, int((time.time() - start) * 1000), not local)
     return code
 

@@ -61,7 +61,7 @@ archived, pinned, preview}`. Text output shortens long messages, so quote from `
   line. Never clear their draft yourself.
 - Before any send, check with `wa read <chat> -n 5` that the text is not already there.
 - Exit 0 prints `sent and confirmed` with the message id. Exit 5 means Send was pressed
-  but the message was not found where expected. Check with `wa read`, and never resend
+  but wa could not confirm the message. It may have come from another device. Check with `wa read`, and never resend
   without asking. Exit 2 with "one message at a time" means wait the time it prints.
 
 ## Exit codes
@@ -73,7 +73,8 @@ archived, pinned, preview}`. Text output shortens long messages, so quote from `
 - `3`: wa cannot read the database, reach the Mac, or open the chat to send. Tell the
   user the `Try:` line from stderr. Do not change macOS privacy settings yourself.
 - `1`: WhatsApp changed its database format or its window. Tell the user to upgrade wa.
-  After a send attempt, nothing was sent and the text may wait in the chat.
+  After a send attempt, nothing was sent and wa emptied the message box. If stderr says
+  the text may still wait there, tell the user to delete it in WhatsApp.
 - `4`: a bug in wa. Tell the user, with the stderr line.
 - `5`: `wa send` pressed Send, but it is not confirmed. Do not resend. Tell the user.
 

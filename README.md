@@ -163,7 +163,7 @@ whether the file is on the Mac: `full`, `preview` (only a small thumbnail), or `
 | 2 | bad arguments, or no single chat matched. When several match, stderr lists `wa read <JID>` commands |
 | 3 | cannot read the database, reach the Mac, or open the chat to send. stderr says what to fix |
 | 4 | a bug in wa. Please open an issue |
-| 5 | `wa send` pressed Send, but the message is not in the database, or it is in another chat |
+| 5 | `wa send` pressed Send, but the message is not in the database, it is in another chat, or WhatsApp still holds the text |
 
 ## Use with AI agents
 
@@ -213,19 +213,29 @@ wa send 'Alice Smith' --text 'On my way' --yes     # a direct chat you already h
   send them on stderr.
 - With `--yes` it opens `whatsapp://send?phone=...&text=...` in the background. It finds the
   composer that holds exactly your text and presses Return in WhatsApp only, through
-  Accessibility. The key never goes to the app you are using. If the text is still
-  there, it tries the Send button, then Return with WhatsApp in front. It stops as soon
-  as the message is in the database or the composer is empty, so it never sends twice.
-  Then it waits for the message to appear in the database and prints its id:
+  Accessibility. The key never goes to the app you are using. Then it waits up to 20
+  seconds for the message to reach the database and the composer to let go of the text.
+  Only when neither happened does it try the Send button, then Return with WhatsApp in
+  front. So a slow send is never sent twice. Once the message is in the database, it
+  prints its id:
 
   ```
   $ wa send +12025550100 --text-file test.txt --yes
   sent and confirmed: 2026-11-24T21:04:55+07:00 +12025550100 #161580
   ```
+- Read-back takes only a message with exactly your text. It ignores the line-break style
+  and spaces at the start and end, nothing else. The message must be written after the
+  chat opened, and the composer must have let go of the text. So a message with the same
+  text that you send from your phone meanwhile is never taken for wa's. When one shows up
+  but the composer still holds the text, wa exits 5 and presses nothing more.
+- When no press sends, wa empties the message box, so the text cannot go out later by
+  mistake. If WhatsApp keeps the text anyway, the error tells you to delete it.
 - `--check` opens the chat with the text and names the Send button it found, but sends
   nothing. Use it after a WhatsApp update.
-- It refuses a second `--yes` within 60 seconds of the last one, so it cannot send from a
-  loop. The stamp is `~/.wa/last-send` on the machine you typed `wa send` on.
+- It refuses a second `--yes` within 60 seconds of the last one, or while another
+  `wa send --yes` runs, so it cannot send from a loop. The stamp is `~/.wa/last-send` and
+  the lock is `~/.wa/last-send.lock`, on the machine you typed `wa send` on.
+- Write `--yes` in full. wa takes no shortened flags, so `--y` is an error, exit 2.
 - It stops with nothing sent, exit 1, 2 or 3, when the screen is locked, the number is not
   on WhatsApp, the composer does not hold your exact text, or no press empties it. For a
   group it also stops when the chat list does not show the group, the header names
