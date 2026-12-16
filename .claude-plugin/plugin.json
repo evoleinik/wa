@@ -1,6 +1,6 @@
 {
   "name": "wa",
-  "version": "2026.10.31.2",
+  "version": "2026.12.16.1",
   "description": "WhatsApp for Claude: the wa CLI and a skill over the WhatsApp for Mac database. Reads chats and sends one approved message through the Mac app. No linked device, no QR code.",
   "author": {
     "name": "Evgeny Oleynik",

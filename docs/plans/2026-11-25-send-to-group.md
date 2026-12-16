@@ -2,13 +2,14 @@
 
 **Type:** Decision doc
 **Date:** 2026-11-25
-**Status:** B and C tested live and failed. Groups are preview only for now.
+**Status:** reopened 2026-12-16. On WhatsApp 27.1.14 a variant of B works without the
+clipboard. Groups send with `--yes`.
 
 ## Problem
 
 `wa send` reaches one person. It opens `whatsapp://send?phone=<digits>&text=<text>`.
 That URL takes a phone number only. A group has no number, so wa refused. The first use
-is a note to a customer group ("Team Lunch", `120363000001@g.us`).
+is a note to a customer group.
 
 ## What we know (checked 2026-11-25)
 
@@ -100,11 +101,67 @@ Facts that would reopen this: a WhatsApp update that takes pasted or typed text 
 composer, a URL that opens a chat by JID, or WhatsApp's Shortcuts "Send Message" action
 accepting a group. That last one is untested and needs a shortcut built by hand.
 
+## Live probes (2026-12-16, WhatsApp 27.1.14, macOS 15.8.3)
+
+WhatsApp updated itself on 2026-12-15, which reopened this. The probes ran from Terminal
+on air, which holds Accessibility, in the background. They typed only into the self chat
+("My notes (You)" in 27.1), and only read the customer group. Nothing was sent.
+
+Worked:
+- Set the composer's `AXValue` to the text plus one space, then post Delete to
+  WhatsApp's process. WhatsApp then holds the text: `ChatBar_SendButton` replaces
+  `ChatBar_VoiceMessageButton`. A set value alone still changes nothing, as on 26.47.
+  The Delete is the key press that makes WhatsApp read the box. This works with
+  WhatsApp in the background.
+- WhatsApp sometimes drops that Delete. In one run the first two of three were lost.
+  So wa presses again, but only while the extra space is still there.
+- Characters posted with `CGEventKeyboardSetUnicodeString` now arrive too, though the
+  first one was lost. wa does not use them.
+- The chat list is still `ChatListView_TableView`, with one `AXButton` per loaded row.
+  The open chat's header is also an `AXButton` named after the chat, in
+  `WDSNavigationBar`, so the row search must stay inside the list.
+- An unread row is labelled "Name, N unread messages".
+- The open chat's row is an `AXStaticText`, not an `AXButton`, and cannot be pressed.
+  So when the header already names the group, wa skips the row search.
+- The list loads only the rows on screen. It offers `AXScrollUpByPage` and
+  `AXScrollDownByPage`, which page through it.
+- After a row press, the header's `AXDescription` is the group name, its `AXValue`
+  lists the members, and the composer has focus.
+
+Still failing:
+- Cmd+V posted to the process, and Edit > Paste pressed through Accessibility.
+- The search field is still an `AXStaticText`.
+
+Found on the way:
+- The voice button's help reads "release to send", so wa's Send pattern matched it.
+  It now refuses any label that names voice, audio or recording.
+- Opening a person's chat by URL with no text empties its composer, for WhatsApp too.
+
+## Outcome — 2026-12-16
+
+B, with Delete in place of paste. For a group, wa:
+
+1. Finds the group's row in the chat list by its exact name, scrolling the list. It
+   skips this when the group is already open.
+2. Presses it, and checks the header names the group.
+3. Stops if the message box holds a draft.
+4. Sets the text plus a space, and presses Delete until the space is gone.
+5. Checks the box holds exactly the text and Send appeared. If not, it empties the box
+   and stops with nothing sent.
+6. Sends as for a person. Read-back must find the message in the group's JID.
+
+The clipboard is never touched. The unique-name check still guards the name, and the
+header check guards the press. A contact named like the group cannot match, because the
+chat list holds only chats.
+
 ## Questions for Eugene
 
 1. (Unknowns) Should wa try WhatsApp's Shortcuts "Send Message" action for groups? It
    needs you to build one shortcut in the Shortcuts app once. Default: no, until a group
    send is needed again.
+   Answer, 2026-12-16: not needed. The Delete method works on 27.1.
+2. (Proof) Which group takes the first live send? A test group with only you shows no
+   one a test message. Default: the next real message you approve for a group.
 
 ## Review notes (2026-11-25, automated security review)
 

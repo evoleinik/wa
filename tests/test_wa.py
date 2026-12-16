@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import contextlib
 import unittest
 import unittest.mock
 
@@ -629,13 +630,21 @@ class SendTest(unittest.TestCase):
         self.assertEqual(p.returncode, 2)
         self.assertIn("empty", p.stderr)
 
-    def test_group_preview_names_the_group_and_its_members(self):
+    def test_group_preview_names_the_group_and_says_how_to_send(self):
         for to in ("120363000001@g.us", "team lunch"):
             p = self.run_wa("send", to, "--text", "hi all")
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertIn("To:   Team Lunch (group, 2 members, 120363000001@g.us)", p.stdout)
-            self.assertIn("does not send to groups yet", p.stdout)
-            self.assertNotIn("--yes", p.stderr)
+            self.assertNotIn("does not send", p.stdout)
+            cmd = p.stderr.split("Not sent. To send it: ", 1)[1].strip()
+            # by JID, so a rename between preview and send cannot move it to another chat
+            self.assertEqual(shlex.split(cmd), ["wa", "send", "120363000001@g.us", "--text",
+                                                "hi all", "--yes"])
+        p = self.run_wa("send", "--text", "hi", "--", "Team Lunch")
+        cmd = p.stderr.split("Not sent. To send it: ", 1)[1].strip()
+        self.assertEqual(shlex.split(cmd), ["wa", "send", "--text", "hi", "--yes", "--",
+                                            "120363000001@g.us"])
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".wa", "last-send")))
         got = json.loads(self.run_wa("send", "Team Lunch", "--text", "x", "--json").stdout)
         self.assertEqual((got["group"], got["members"], got["phone"]), (True, 2, None))
 
@@ -657,6 +666,15 @@ class SendTest(unittest.TestCase):
         db.close()
         p = self.run_wa("send", "120363000001@g.us", "--text", "hi")
         self.assertEqual(p.returncode, 2, p.stderr)
+        self.tearDown()
+        self.setUp()
+        db = sqlite3.connect(self.db)  # the chat list shows both rows the same way
+        db.execute("INSERT INTO ZWACHATSESSION (Z_PK, ZPARTNERNAME, ZCONTACTJID, ZSESSIONTYPE, "
+                   "ZHIDDEN, ZREMOVED) VALUES (9, 'Team  lunch', '120363000009@g.us', 1, 0, 0)")
+        db.commit()
+        db.close()
+        p = self.run_wa("send", "120363000001@g.us", "--text", "hi")
+        self.assertEqual(p.returncode, 2, p.stderr)
 
     def test_group_without_member_columns_is_exit_1(self):
         build_db(self.db + "2", drop="ZWAGROUPMEMBER.ZISACTIVE")
@@ -664,12 +682,154 @@ class SendTest(unittest.TestCase):
         self.assertEqual(p.returncode, 1)
         self.assertIn("ZISACTIVE", p.stderr)
 
+    def group_window(self, wa, pages=(("Team Lunch",),), page=0, draft="", takes_text=True,
+                     drops=0, opens=None, switch_after_fill=False, garble=False, lands_in=2,
+                     open_now=None):
+        """WhatsApp 27.1's window as wa sees it through Accessibility, for a group send.
+
+        The chat list shows one page of rows at a time, labelled as WhatsApp does: direction
+        marks, and ", N unread messages" on unread rows. The navigation bar's header button
+        carries the open chat's name too, so a match outside the list would press the wrong
+        thing. Delete makes WhatsApp take the composer's text into its own state, unless
+        takes_text is False. The first `drops` Delete presses are lost, as WhatsApp sometimes
+        loses one. opens names the chat a row press really opens. switch_after_fill opens
+        another chat once the text is in. garble makes Delete eat a real character too.
+        Return sends what WhatsApp holds, as a row in chat session lands_in. open_now names
+        the chat already open: its header says so, and its row is plain text, as WhatsApp
+        shows the open chat.
+        Returns (fake AX, calls, composer).
+        """
+        calls, state, test = [], {"model": draft, "page": page, "drops": drops}, self
+
+        def el(role, ident=None, desc=None, kids=(), **more):
+            node = dict(more, AXRole=role, AXIdentifier=ident, AXDescription=desc,
+                        AXChildren=list(kids))
+            for k in node["AXChildren"]:
+                k["AXParent"] = node
+            return node
+        rows = [[el("AXStaticText" if r == open_now else "AXButton", desc="\u200e" + r,
+                    AXValue="last message") for r in pg] for pg in pages]
+        chat_list = el("AXGroup", "ChatListView_TableView")
+        header = el("AXButton", "NavigationBar_HeaderViewButton", desc=open_now or "Alice Smith")
+        composer = el("AXTextArea", "ChatBar_ComposerTextView", AXValue=draft or None)
+        button = el("AXButton")
+        win = el("AXWindow", kids=[
+            chat_list,
+            el("AXGroup", "WDSNavigationBar", kids=[el("AXButton", desc="Team Lunch"), header]),
+            el("AXGroup", kids=[composer, button])])
+
+        def sync():
+            chat_list["AXChildren"] = rows[state["page"]] if rows else []
+            send = bool(state["model"])
+            button.update(AXIdentifier="ChatBar_SendButton" if send else "ChatBar_VoiceMessageButton",
+                          AXDescription="Send" if send else "\u200eVoice message",
+                          AXHelp=None if send else "Double tap and hold to record, release to send.")
+        sync()
+
+        class FakeAX:
+            walk, label = wa.AX.walk, wa.AX.label
+
+            def trusted(self):
+                return True
+
+            def app(self, pid):
+                return {"AXWindows": [win], "AXFocusedUIElement": composer}
+
+            def get(self, node, attr):
+                return node.get(attr)
+
+            def press(self, node):
+                listed = [r for pg in rows for r in pg]
+                calls.append("press " + ("row" if node in listed else "other"))
+                if node in listed:
+                    header["AXDescription"] = opens or wa.UNREAD.sub(
+                        "", node["AXDescription"].strip("\u200e"))
+                return True
+
+            def act(self, node, action):
+                calls.append(action)
+                step = 1 if action == "AXScrollDownByPage" else -1
+                state["page"] = min(max(state["page"] + step, 0), len(rows) - 1)
+                sync()
+                return True
+
+            def focus(self, node):
+                return True
+
+            def set_value(self, node, text):
+                calls.append("set %r" % text)
+                node["AXValue"] = text
+                return True
+
+            def key(self, pid, code, command=False):
+                calls.append("key %d" % code)
+                if state["drops"]:
+                    state["drops"] -= 1
+                elif code == 51 and composer["AXValue"]:
+                    composer["AXValue"] = composer["AXValue"][:-2 if garble else -1]
+                    if takes_text:
+                        state["model"] = composer["AXValue"]
+                        sync()
+                    if switch_after_fill and state["model"]:
+                        header["AXDescription"] = "Alice Smith"
+
+            def return_key(self, pid):
+                calls.append("return")
+                if state["model"]:
+                    db = sqlite3.connect(test.db)
+                    db.execute("INSERT INTO ZWAMESSAGE (Z_PK, ZCHATSESSION, ZISFROMME, "
+                               "ZMESSAGETYPE, ZMESSAGEDATE, ZTEXT) VALUES (100, ?, 1, 0, ?, ?)",
+                               [lands_in, ago(0), state["model"]])
+                    db.commit()
+                    db.close()
+                    composer["AXValue"], state["model"] = None, ""
+                    sync()
+        return FakeAX(), calls, composer
+
+    def on_mac(self, wa, ax):
+        """wa on a Mac whose WhatsApp window is ax, with no waiting."""
+        real_run = subprocess.run
+
+        def fake_run(cmd, *args, **kw):
+            if cmd[0] == "/usr/bin/open":
+                return subprocess.CompletedProcess(cmd, 0)
+            return real_run(cmd, *args, **kw)
+        wa.UI_WAIT, wa.SETTLE_WAIT, wa.READBACK_WAIT = 1, 0.2, 0.3
+        stack = contextlib.ExitStack()
+        for patch in (unittest.mock.patch.object(wa, "AX", lambda: ax),
+                      unittest.mock.patch.object(wa, "whatsapp_pid", lambda: 1),
+                      unittest.mock.patch.object(wa, "screen_locked", lambda: False),
+                      unittest.mock.patch.object(wa.sys, "platform", "darwin"),
+                      unittest.mock.patch.object(wa.subprocess, "run", fake_run),
+                      unittest.mock.patch.object(wa.time, "sleep", lambda s: None),
+                      unittest.mock.patch.dict(os.environ, self.env)):
+            stack.enter_context(patch)
+        return stack
+
+    def open_group(self, wa, ax, text="hi all"):
+        target = wa.send_target(wa.connect(self.db), "Team Lunch")
+        with self.on_mac(wa, ax):
+            return wa.open_chat(target, text)
+
+    def group_main(self, wa, ax, argv):
+        """wa.main on that Mac. Returns (exit code, stdout, stderr)."""
+        out, err = unittest.mock.MagicMock(), unittest.mock.MagicMock()
+        with self.on_mac(wa, ax), unittest.mock.patch("sys.stdout", out), \
+                unittest.mock.patch("sys.stderr", err):
+            code = wa.main(argv)
+        return (code, "".join(c.args[0] for c in out.write.call_args_list),
+                "".join(c.args[0] for c in err.write.call_args_list))
+
     def test_group_send_confirms_in_the_group_only(self):
-        code, out, err, calls = self.in_process(
-            ["send", "Team Lunch", "--text", "hi all", "--yes", "--json"], wrote=(2, "hi all"))
+        wa = load_wa()
+        ax, calls, _ = self.group_window(wa)
+        code, out, err = self.group_main(wa, ax, ["send", "Team Lunch", "--text", "hi all",
+                                                  "--yes", "--json"])
         self.assertEqual(code, 0, err)
-        self.assertEqual(calls, ["open 120363000001@g.us", "return"])
-        self.assertTrue(json.loads(out)["confirmed"])
+        self.assertEqual(calls, ["press row", "set 'hi all '", "key 51", "return"])
+        got = json.loads(out)
+        self.assertEqual((got["confirmed"], got["jid"], got["id"]), (True, "120363000001@g.us", 100))
+        self.assertTrue(os.path.exists(os.path.join(self.home, ".wa", "last-send")))
         self.tearDown()
         self.setUp()
         db = sqlite3.connect(self.db)  # a person's @lid chat passes for a person, never a group
@@ -677,17 +837,89 @@ class SendTest(unittest.TestCase):
                    "ZHIDDEN, ZREMOVED) VALUES (9, 'Someone', '1234@lid', 0, 0, 0)")
         db.commit()
         db.close()
-        code, _, err, _ = self.in_process(["send", "Team Lunch", "--text", "hi", "--yes"],
-                                          wrote=(9, "hi"))
-        self.assertEqual(code, 5)
+        ax, calls, _ = self.group_window(wa, lands_in=9)
+        code, _, err = self.group_main(wa, ax, ["send", "Team Lunch", "--text", "hi", "--yes"])
+        self.assertEqual(code, 5, err)
         self.assertIn("wa read 120363000001@g.us", err)
 
-    def test_group_send_and_check_refuse_and_send_nothing(self):
-        for flag in ("--yes", "--check"):
-            p = self.run_wa("send", "Team Lunch", "--text", "hi", flag)
-            self.assertEqual(p.returncode, 2, flag)
-            self.assertIn("previews a group message", p.stderr)
+    def test_group_check_fills_the_box_and_presses_nothing(self):
+        wa = load_wa()
+        ax, calls, composer = self.group_window(wa)
+        code, out, err = self.group_main(wa, ax, ["send", "Team Lunch", "--text", "hi", "--check"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("Ready: the message waits in the chat with Team Lunch", out)
+        self.assertNotIn("return", calls)
+        self.assertEqual(composer["AXValue"], "hi")
         self.assertFalse(os.path.exists(os.path.join(self.home, ".wa", "last-send")))
+
+    def test_group_opens_from_the_chat_list_and_takes_the_text(self):
+        wa = load_wa()
+        ax, calls, _ = self.group_window(wa)
+        _, pid, composer, button = self.open_group(wa, ax, "hi all")
+        self.assertEqual(calls, ["press row", "set 'hi all '", "key 51"])
+        self.assertEqual((composer["AXValue"], button["AXDescription"]), ("hi all", "Send"))
+
+    def test_group_row_is_found_unread_and_off_screen(self):
+        wa = load_wa()
+        pages = (("Alice Smith", "Bob's Shop"), ("Carol",), ("Team Lunch, 3 unread messages",))
+        ax, calls, _ = self.group_window(wa, pages=pages, page=1)
+        self.open_group(wa, ax)
+        self.assertEqual(calls[:5], ["AXScrollUpByPage", "AXScrollUpByPage",
+                                     "AXScrollDownByPage", "AXScrollDownByPage", "press row"])
+
+    def test_an_open_group_is_used_without_its_row(self):
+        wa = load_wa()
+        pages = (("Alice Smith",), ("Team Lunch",))
+        ax, calls, composer = self.group_window(wa, pages=pages, open_now="Team Lunch")
+        self.open_group(wa, ax, "hi all")
+        self.assertEqual(calls, ["set 'hi all '", "key 51"])
+        self.assertEqual(composer["AXValue"], "hi all")
+        ax, calls, _ = self.group_window(wa, pages=pages, open_now="Team Lunch", draft="half")
+        with self.assertRaises(wa.Fail) as e:
+            self.open_group(wa, ax)
+        self.assertEqual(e.exception.code, 3)
+        self.assertEqual(calls, [])
+
+    def test_a_lost_delete_is_pressed_again_only_while_the_space_waits(self):
+        wa = load_wa()
+        ax, calls, composer = self.group_window(wa, drops=2)
+        self.open_group(wa, ax, "hi all")
+        self.assertEqual(calls, ["press row", "set 'hi all '", "key 51", "key 51", "key 51"])
+        self.assertEqual(composer["AXValue"], "hi all")
+
+    def test_group_send_stops_before_typing_when_the_chat_is_not_right(self):
+        wa = load_wa()
+        for kw, code, said in (({"pages": (("Team Lunch 2",),)}, 3, "chat list does not show"),
+                               ({"pages": ((),)}, 3, "chat list does not show"),
+                               ({"draft": "half-written"}, 3, "already holds text"),
+                               ({"opens": "Team Lunch 2"}, 1, "did not open")):
+            ax, calls, _ = self.group_window(wa, **kw)
+            with self.assertRaises(wa.Fail) as e:
+                self.open_group(wa, ax)
+            self.assertEqual(e.exception.code, code, kw)
+            self.assertIn(said, e.exception.msg, kw)
+            self.assertFalse([c for c in calls if c.startswith(("set", "key"))], kw)
+
+    def test_group_send_stops_when_whatsapp_ignores_or_garbles_the_text(self):
+        wa = load_wa()
+        for kw in ({"takes_text": False}, {"garble": True}):
+            ax, calls, composer = self.group_window(wa, **kw)
+            code, _, err = self.group_main(wa, ax, ["send", "Team Lunch", "--text", "hi all",
+                                                    "--yes"])
+            self.assertEqual(code, 1, kw)
+            self.assertIn("Nothing was sent", err, kw)
+            self.assertNotIn("return", calls, kw)
+            self.assertFalse(composer["AXValue"], kw)  # the box is left empty
+            self.assertIsNone(wa.send_button(ax, 1), kw)  # for WhatsApp too
+            self.assertFalse(os.path.exists(os.path.join(self.home, ".wa", "last-send")), kw)
+
+    def test_group_send_leaves_another_chat_alone(self):
+        wa = load_wa()
+        ax, calls, composer = self.group_window(wa, switch_after_fill=True)
+        code, _, err = self.group_main(wa, ax, ["send", "Team Lunch", "--text", "hi", "--yes"])
+        self.assertEqual(code, 1, err)
+        self.assertIn("Another chat opened", err)
+        self.assertEqual(calls, ["press row", "set 'hi '", "key 51"])  # no cleanup, no Return
 
     def test_send_confirms_by_reading_the_message_back(self):
         code, out, err, calls = self.in_process(
@@ -805,7 +1037,9 @@ class SendTest(unittest.TestCase):
         wa = load_wa()
         for label in ("Send", "send message", "AXSend Send"):
             self.assertTrue(wa.SEND_WORDS.search(label), label)
-        for label in ("Send voice message", "Send sticker", "Sender info", "Attach"):
+        for label in ("Send voice message", "Send sticker", "Sender info", "Attach",
+                      "Voice message ChatBar_VoiceMessageButton Double tap and hold to "
+                      "record, release to send or slide left to cancel."):
             self.assertFalse(wa.SEND_WORDS.search(label), label)
         self.assertEqual(wa.norm(" a\n b  c "), "a b c")
 

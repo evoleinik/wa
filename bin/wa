@@ -13,10 +13,10 @@ wa then runs that small signed program over SSH, and only it holds the grant.
 `wa media <id>` is the one command that writes, and only a copy of one media file,
 into ~/.cache/wa/media or the -o path, on the machine running wa.
 
-`wa send` sends one message to a person through WhatsApp for Mac, only with --yes. It
-opens whatsapp://send, checks the composer holds the text, presses Send through
-Accessibility, and reads the message back from the database. For a group it only
-previews: it names the group and its member count, and sends nothing.
+`wa send` sends one message to a person or a group through WhatsApp for Mac, only with
+--yes. It opens the chat, checks the composer holds the text, presses Send through
+Accessibility, and reads the message back from the database. A person's chat opens
+through whatsapp://send. A group opens from its row in WhatsApp's chat list.
 
 Exit codes: 0 ok (empty results print a hint to stderr), 1 WhatsApp changed its
 database schema or its window, 2 bad arguments or no single chat matched, 3 cannot
@@ -41,7 +41,7 @@ from datetime import datetime
 
 DEFAULT_DB = os.path.expanduser(
     "~/Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite")
-VERSION = "2026.11.25.1"
+VERSION = "2026.12.16.1"
 HOST = os.environ.get("WA_HOST")  # SSH host of the Mac; unset means read locally
 # Path of wa-launch on the Mac. wa-launch also sets it for the wa it runs, so hints name it.
 LAUNCHER = os.environ.get("WA_LAUNCHER")
@@ -476,7 +476,7 @@ def send_target(db, to):
 
     A person: a phone number, or a direct chat with a phone JID. A group: its exact JID
     or its exact name, and that name must belong to no other chat, because wa opens the
-    group by searching WhatsApp's chat list for it.
+    group by its name in WhatsApp's chat list.
     """
     digits = phone_digits(to)
     if digits:
@@ -500,16 +500,15 @@ def group_target(db, to, pk, name, jid):
     if to != jid and to.casefold() != (name or "").casefold():
         raise Fail(2, "%r only matches part of the group name %r" % (to, clean(name)),
                    "pass the group's exact name or its JID: wa send %s ..." % shlex.quote(jid))
-    # WhatsApp's search also lists hidden chats and people by their push name, so count
-    # those too. Contacts in the address book are not in this database: read-back is the
-    # check for them.
-    same = db.execute("SELECT count(*) FROM ZWACHATSESSION WHERE lower(ZPARTNERNAME) = lower(?)",
-                      [name or ""]).fetchone()[0] + db.execute(
-        "SELECT count(*) FROM ZWAPROFILEPUSHNAME WHERE lower(ZPUSHNAME) = lower(?)",
-        [name or ""]).fetchone()[0]
-    if not name or same > 1:
+    # Count every chat, hidden ones too, and people by their push name, under the rule wa
+    # uses to match the chat list's rows, so the row it presses can only be this group.
+    key = group_key(name)
+    same = sum(1 for (n,) in db.execute(
+        "SELECT ZPARTNERNAME FROM ZWACHATSESSION UNION ALL SELECT ZPUSHNAME FROM ZWAPROFILEPUSHNAME")
+        if group_key(n) == key)
+    if not key or same > 1:
         raise Fail(2, "%d chats or people are named %r, so wa cannot pick the group in "
-                   "WhatsApp's search. Nothing was sent." % (same, clean(name)),
+                   "WhatsApp's chat list. Nothing was sent." % (same, clean(name)),
                    "rename the group in WhatsApp so its name is unique, then rerun")
     cols = {r[1] for r in db.execute("PRAGMA table_info(ZWAGROUPMEMBER)")}
     missing = [c for c in ("ZCHATSESSION", "ZISACTIVE") if c not in cols]
@@ -617,11 +616,19 @@ class AX:
         return out.value
 
     def press(self, el):
-        return self.ax.AXUIElementPerformAction(el, self.cfstr("AXPress")) == 0
+        return self.act(el, "AXPress")
+
+    def act(self, el, action):
+        return self.ax.AXUIElementPerformAction(el, self.cfstr(action)) == 0
 
     def focus(self, el):
         true = self.c.c_void_p.in_dll(self.cf, "kCFBooleanTrue")
         return self.ax.AXUIElementSetAttributeValue(el, self.cfstr("AXFocused"), true) == 0
+
+    def set_value(self, el, text):
+        """Show text in a text field. WhatsApp keeps its own copy until a key press."""
+        ref = self.cf.CFStringCreateWithCString(None, text.encode(), self.UTF8)
+        return self.ax.AXUIElementSetAttributeValue(el, self.cfstr("AXValue"), ref) == 0
 
     def key(self, pid, code, command=False):
         """Press one key in one app only. The key never reaches the app in front."""
@@ -667,7 +674,11 @@ def screen_locked():
     return any(u.get("CGSSessionScreenIsLocked") for u in users)
 
 
-SEND_WORDS = re.compile(r"^send$|\bsend\b(?!.*\b(voice|audio|sticker|gif|photo|file)\b)", re.I)
+# Not Send: "Send voice message", or WhatsApp 27's voice button, whose help says
+# "release to send".
+SEND_WORDS = re.compile(r"^(?!.*\b(voice|audio|record|sticker|gif|photo|file)\b).*\bsend\b", re.I)
+BIDI = re.compile("[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+UNREAD = re.compile(r", \d+ unread messages?$")  # how WhatsApp 27.1 labels an unread row
 REFUSED = re.compile(r"invalid|not on whatsapp|isn.t on whatsapp", re.I)
 
 
@@ -729,8 +740,119 @@ def nearest_send(ax, up, seen=None):
     return None
 
 
-GROUP_SEND = ("wa cannot put text into a group's composer yet, so it previews a group "
-              "message but does not send or --check it. Nothing was sent.")
+def group_key(text):
+    """A chat name as wa compares it: no direction marks, extra spaces, case or unread count."""
+    if not isinstance(text, str):
+        return None
+    return UNREAD.sub("", norm(BIDI.sub("", text)).casefold())
+
+
+def with_id(ax, pid, ident):
+    return [el for win in ax.get(ax.app(pid), "AXWindows") or [] for el, _ in ax.walk(win)
+            if ax.get(el, "AXIdentifier") == ident]
+
+
+SCROLL_PAGES = 50  # the chat list loads only the rows on screen, so wa scrolls it
+
+
+def chat_row(ax, pid, key):
+    """(the one row named key in WhatsApp's chat list or None, the list, the row names).
+
+    Only rows inside the list count: the open chat's header is a button with the same name.
+    """
+    for lst in with_id(ax, pid, "ChatListView_TableView"):
+        names = [(el, group_key(ax.get(el, "AXDescription")))
+                 for el, _ in ax.walk(lst, limit=1000) if ax.get(el, "AXRole") == "AXButton"]
+        rows = [el for el, name in names if name == key]
+        return (rows[0] if len(rows) == 1 else None), lst, [name for _, name in names]
+    return None, None, None
+
+
+def find_row(ax, pid, key):
+    """The group's row in the chat list. Scrolls up to the top, then down a page at a time."""
+    row, lst, seen = chat_row(ax, pid, key)
+    for action, pages in (("AXScrollUpByPage", 2 * SCROLL_PAGES), ("AXScrollDownByPage", SCROLL_PAGES)):
+        for _ in range(pages):
+            if row is not None or lst is None:
+                return row
+            ax.act(lst, action)
+            for wait in (0.3, 1.0):  # a slow refresh is not the end of the list
+                time.sleep(wait)
+                row, lst, now = chat_row(ax, pid, key)
+                if row is not None or now != seen:
+                    break
+            if row is None and now == seen:
+                break  # the list did not move: it is at its top or bottom
+            seen = now
+    return row
+
+
+def group_is_open(ax, pid, key):
+    """Whether the one chat header WhatsApp shows names the group."""
+    return [group_key(ax.get(h, "AXDescription"))
+            for h in with_id(ax, pid, "NavigationBar_HeaderViewButton")] == [key]
+
+
+def send_button(ax, pid):
+    """WhatsApp's own Send button. It replaces the voice button while the box holds text."""
+    found = with_id(ax, pid, "ChatBar_SendButton")
+    return found[0] if len(found) == 1 else None
+
+
+def fill(ax, el, pid, text):
+    """Put text in a text field so WhatsApp takes it too.
+
+    WhatsApp ignores text set through Accessibility until a key press edits it. So wa sets
+    the text plus a space and presses Delete in WhatsApp only. WhatsApp sometimes drops
+    that key, so wa presses again, but only while the extra space is still there.
+    """
+    ax.set_value(el, text + " ")
+    for _ in range(5):
+        time.sleep(0.5)
+        if ax.get(el, "AXValue") != text + " ":
+            break
+        ax.key(pid, 51)  # kVK_Delete
+    time.sleep(0.5)
+
+
+def open_group(ax, target, text):
+    """Open a group from WhatsApp's chat list and fill its composer. Returns (pid, composer).
+
+    No URL opens a group. wa presses the group's row, then checks that the chat's header
+    names the group and that its composer is empty, so it never types over a draft. It
+    then puts the text in through fill(). WhatsApp shows the open chat's row as plain
+    text that cannot be pressed, so when the header already names the group wa skips
+    the row.
+    """
+    key, name = group_key(target["name"]), target["name"]
+    subprocess.run(["/usr/bin/open", "-g", "-b", "net.whatsapp.WhatsApp"], capture_output=True)
+    deadline, pid = time.time() + UI_WAIT, None
+    while time.time() < deadline and not pid:
+        time.sleep(0.5)
+        pid = whatsapp_pid()
+    while time.time() < deadline and pid and not with_id(ax, pid, "ChatListView_TableView"):
+        time.sleep(0.5)
+    if not (pid and group_is_open(ax, pid, key)):
+        row = find_row(ax, pid, key) if pid else None
+        if not row:
+            raise Fail(3, "WhatsApp's chat list does not show %s right now. Nothing was sent."
+                       % name, "open WhatsApp's window and scroll the group into view, or pin "
+                       "it, then rerun")
+        ax.press(row)
+    deadline, composer = time.time() + UI_WAIT, None
+    while time.time() < deadline and composer is None:
+        time.sleep(0.5)
+        found = with_id(ax, pid, "ChatBar_ComposerTextView")
+        composer = found[0] if group_is_open(ax, pid, key) and len(found) == 1 else None
+    if composer is None:
+        raise Fail(1, "WhatsApp did not open %s from its chat list. Nothing was sent." % name,
+                   "open the group in WhatsApp, then rerun, or report it at " + ISSUES)
+    if ax.get(composer, "AXValue") or send_button(ax, pid):
+        raise Fail(3, "%s's message box already holds text. Nothing was sent." % name,
+                   "send or delete that draft in WhatsApp, then rerun")
+    ax.focus(composer)
+    fill(ax, composer, pid, text)
+    return pid, composer
 
 
 def open_chat(target, text):
@@ -739,11 +861,6 @@ def open_chat(target, text):
     Raises Fail with nothing sent when Accessibility, the screen, the number or the window
     is not as expected.
     """
-    if target["group"]:
-        # No URL opens a group, and WhatsApp 26.47 ignores every way wa tried to put
-        # text into an open group's composer. See docs/plans/2026-11-25-send-to-group.md.
-        raise Fail(2, GROUP_SEND, "send it in WhatsApp yourself; wa read %s -n 3 then "
-                   "shows it" % shlex.quote(target["jid"]))
     if sys.platform != "darwin":
         raise Fail(3, "sending needs WhatsApp for Mac", "set WA_HOST to the Mac's SSH host")
     ax = AX()
@@ -752,6 +869,25 @@ def open_chat(target, text):
                    "Nothing was sent.", AX_FIX)
     if screen_locked():
         raise Fail(3, "the Mac's screen is locked. Nothing was sent.", "unlock the Mac, then rerun")
+    if target["group"]:
+        key = group_key(target["name"])
+        pid, composer = open_group(ax, target, text)
+        deadline = time.time() + SETTLE_WAIT
+        while time.time() < deadline:
+            button = send_button(ax, pid)
+            if button and is_composer(ax, composer, norm(text)) and group_is_open(ax, pid, key):
+                return ax, pid, composer, button
+            time.sleep(0.5)
+        left = ""
+        if group_is_open(ax, pid, key):
+            fill(ax, composer, pid, "")  # empty the box, for WhatsApp too
+            if send_button(ax, pid):
+                left = " WhatsApp may still hold text in the group's message box: clear it."
+        else:
+            left = " Another chat opened meanwhile, so wa left both message boxes alone."
+        raise Fail(1, "WhatsApp did not take the text into %s's message box. Nothing was sent.%s"
+                   % (target["name"], left),
+                   "send it in WhatsApp yourself, or report it at " + ISSUES)
     url = "whatsapp://send?" + urllib.parse.urlencode(
         {"phone": target["phone"].lstrip("+"), "text": text}, quote_via=urllib.parse.quote)
     if subprocess.run(["/usr/bin/open", "-g", url], capture_output=True).returncode != 0:
@@ -787,6 +923,11 @@ def press_send(target, text, after_pk):
     to the front, then press Return in WhatsApp only.
     """
     ax, pid, composer, button = open_chat(target, text)
+    key = group_key(target["name"]) if target["group"] else None
+
+    def ready():
+        """The text still waits in the box, and for a group, the group is still open."""
+        return bool(find_composer(ax, pid, text)[0]) and (key is None or group_is_open(ax, pid, key))
 
     def settled():
         row = read_back(after_pk, target, text, wait=SETTLE_WAIT)
@@ -812,6 +953,10 @@ def press_send(target, text, after_pk):
              ("the Send button", lambda: ax.press(button)),
              ("the Return key with WhatsApp in front", lambda: via_return(True)))
     for how, act in tries:
+        if not ready():
+            raise Fail(1, "the chat with the message is no longer open in WhatsApp, so wa "
+                       "stopped. Nothing was sent.", "check with wa read %s -n 3, then rerun"
+                       % shlex.quote(target["phone"] or target["jid"]))
         if not act():
             continue
         got = settled()
@@ -854,10 +999,8 @@ def cmd_send(db, a):
     if a.check:
         return check_chat(target, text, out)
     if not a.yes:
-        return out, lambda o: "To:   %s\nText: %s%s" % (
-            to_label(o), "\n      ".join(clean(line) for line in o["text"].split("\n")),
-            "\nwa does not send to groups yet. Send this text in WhatsApp yourself."
-            if o["group"] else "")
+        return out, lambda o: "To:   %s\nText: %s" % (
+            to_label(o), "\n      ".join(clean(line) for line in o["text"].split("\n")))
     after = db.execute("SELECT coalesce(max(Z_PK), 0) FROM ZWAMESSAGE").fetchone()[0]
     how, got = press_send(target, text, after)
     got = got or read_back(after, target, text)
@@ -1005,7 +1148,7 @@ def build_parser():
                "  wa media 157535\n  wa status\n"
                "  wa send +12025550100 --text-file msg.txt         # preview, sends nothing\n"
                "  wa send +12025550100 --text-file msg.txt --yes   # send and confirm\n"
-               "  wa send 120363000001@g.us --text-file msg.txt      # a group: preview only\n"
+               "  wa send 120363000001@g.us --text-file msg.txt      # a group, by JID or exact name\n"
                "  WA_HOST=my-mac wa chats\n\n"
                "Status updates, broadcasts and hidden chats are skipped.\n" + ISSUES)
     p.add_argument("--version", action="version", version="wa " + VERSION)
@@ -1035,7 +1178,7 @@ def build_parser():
     w = sub.add_parser("send", parents=[common],
                        help="send one message through WhatsApp for Mac; previews without --yes")
     w.add_argument("to", help="phone number with country code, a direct chat's name or JID, "
-                   "or a group's exact name or JID (...@g.us, preview only)")
+                   "or a group's exact name or JID (...@g.us)")
     body = w.add_mutually_exclusive_group(required=True)
     body.add_argument("--text", help="the message")
     body.add_argument("--text-file", metavar="FILE", help="read the message from a UTF-8 file")
@@ -1088,6 +1231,15 @@ def cmd_usage(as_json):
         for k, v in sorted(out.items())))
 
 
+def yes_command(argv, to, result):
+    """The preview's command with --yes. A group goes by its JID, which a rename cannot move."""
+    argv = list(argv)
+    if result.get("group") and to in argv:
+        argv[len(argv) - 1 - argv[::-1].index(to)] = result["jid"]
+    cut = argv.index("--") if "--" in argv else len(argv)
+    return ["wa"] + argv[:cut] + ["--yes"] + argv[cut:]
+
+
 COMMANDS = {"chats": cmd_chats, "read": cmd_read, "search": cmd_search,
             "recent": cmd_recent, "media": cmd_media, "status": cmd_status, "send": cmd_send}
 
@@ -1111,7 +1263,7 @@ def main(argv):
     # Full Disk Access error names the fix. Off a Mac, WA_HOST is the only way in.
     local = (os.environ.get("WA_LOCAL") == "1" or "WA_DB" in os.environ
              or os.path.exists(path) or (not HOST and sys.platform == "darwin"))
-    start, stamp, group = time.time(), None, False
+    start, stamp, result = time.time(), None, {}
     try:
         if a.cmd == "send" and not os.environ.get("WA_LOCAL"):
             stamp, forward = send_guard(a, as_json)  # the machine you typed wa send on
@@ -1122,7 +1274,6 @@ def main(argv):
             except sqlite3.Error as e:
                 raise Fail(3, "query failed: %s" % e, "wa status, then report it at " + ISSUES)
             emit(result, fmt, as_json)
-            group = a.cmd == "send" and result.get("group")
             code = 0
         elif HOST and a.cmd == "media":
             code = fetch_remote_media(a, HOST, timeout, as_json)
@@ -1147,9 +1298,10 @@ def main(argv):
     if a.cmd == "send" and not os.environ.get("WA_LOCAL"):
         if code in (0, 5) and stamp:
             mark_sent(stamp)  # 5 may have sent, so it counts toward the gap too
-        elif code == 0 and not a.check and not group and not a.to.endswith("@g.us"):
+        elif code == 0 and not a.check:
             sys.stdout.flush()
-            print("Not sent. To send it: " + shlex.join(["wa"] + argv + ["--yes"]), file=sys.stderr)
+            print("Not sent. To send it: " + shlex.join(yes_command(argv, a.to, result)),
+                  file=sys.stderr)
     log_usage(a.cmd, code, int((time.time() - start) * 1000), not local)
     return code
 
