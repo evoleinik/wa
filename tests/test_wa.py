@@ -540,7 +540,7 @@ class SendTest(unittest.TestCase):
         clock, so a wait costs no real time. Returns calls: each action taken.
         """
         wa = load_wa()
-        clock = [time.time()]
+        clock = [0.0]  # set to now once the stamp is written, which macOS dates finely
         calls, state = [], {"held": True, "front": False, "due": None}
 
         def insert(pk, session, text):
@@ -602,6 +602,7 @@ class SendTest(unittest.TestCase):
             os.makedirs(os.path.join(self.home, ".wa"), exist_ok=True)
             open(os.path.join(self.home, ".wa", "last-send"), "w").close()
         out, err = unittest.mock.MagicMock(), unittest.mock.MagicMock()
+        clock[0] = time.time()
         with unittest.mock.patch.dict(os.environ, self.env), \
                 unittest.mock.patch.object(wa, "open_chat", fake_open), \
                 unittest.mock.patch.object(wa, "find_composer", fake_find), \
