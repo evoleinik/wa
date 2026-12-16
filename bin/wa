@@ -506,7 +506,10 @@ def group_target(db, to, pk, name, jid):
     same = sum(1 for (n,) in db.execute(
         "SELECT ZPARTNERNAME FROM ZWACHATSESSION UNION ALL SELECT ZPUSHNAME FROM ZWAPROFILEPUSHNAME")
         if group_key(n) == key)
-    if not key or same > 1:
+    if not key:
+        raise Fail(2, "the group %s has no name, so wa cannot find it in WhatsApp's chat "
+                   "list. Nothing was sent." % jid, "name the group in WhatsApp, then rerun")
+    if same > 1:
         raise Fail(2, "%d chats or people are named %r, so wa cannot pick the group in "
                    "WhatsApp's chat list. Nothing was sent." % (same, clean(name)),
                    "rename the group in WhatsApp so its name is unique, then rerun")

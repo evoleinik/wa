@@ -675,6 +675,15 @@ class SendTest(unittest.TestCase):
         db.close()
         p = self.run_wa("send", "120363000001@g.us", "--text", "hi")
         self.assertEqual(p.returncode, 2, p.stderr)
+        db = sqlite3.connect(self.db)  # WhatsApp lets a group have no name
+        db.execute("INSERT INTO ZWACHATSESSION (Z_PK, ZPARTNERNAME, ZCONTACTJID, ZSESSIONTYPE, "
+                   "ZHIDDEN, ZREMOVED) VALUES (10, NULL, '120363000010@g.us', 1, 0, 0)")
+        db.commit()
+        db.close()
+        p = self.run_wa("send", "120363000010@g.us", "--text", "hi")
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("has no name", p.stderr)
+        self.assertIn("Try: name the group", p.stderr)
 
     def test_group_without_member_columns_is_exit_1(self):
         build_db(self.db + "2", drop="ZWAGROUPMEMBER.ZISACTIVE")
