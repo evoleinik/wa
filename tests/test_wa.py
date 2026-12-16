@@ -693,7 +693,7 @@ class SendTest(unittest.TestCase):
         self.assertIn("ZISACTIVE", p.stderr)
 
     def group_window(self, wa, pages=(("Team Lunch",),), page=0, draft="", takes_text=True,
-                     drops=0, opens=None, switch_after_fill=False, garble=False, lands_in=2,
+                     back_lost=False, opens=None, switch_after_fill=False, garble=False, lands_in=2,
                      open_now=None):
         """WhatsApp 27.1's window as wa sees it through Accessibility, for a group send.
 
@@ -701,15 +701,15 @@ class SendTest(unittest.TestCase):
         marks, and ", N unread messages" on unread rows. The navigation bar's header button
         carries the open chat's name too, so a match outside the list would press the wrong
         thing. Delete makes WhatsApp take the composer's text into its own state, unless
-        takes_text is False. The first `drops` Delete presses are lost, as WhatsApp sometimes
-        loses one. opens names the chat a row press really opens. switch_after_fill opens
+        takes_text is False. With back_lost, every key is lost until WhatsApp is brought to
+        the front, as on a real Mac some days. opens names the chat a row press really opens. switch_after_fill opens
         another chat once the text is in. garble makes Delete eat a real character too.
         Return sends what WhatsApp holds, as a row in chat session lands_in. open_now names
         the chat already open: its header says so, and its row is plain text, as WhatsApp
         shows the open chat.
         Returns (fake AX, calls, composer).
         """
-        calls, state, test = [], {"model": draft, "page": page, "drops": drops}, self
+        calls, state, test = [], {"model": draft, "page": page, "front": False}, self
 
         def el(role, ident=None, desc=None, kids=(), **more):
             node = dict(more, AXRole=role, AXIdentifier=ident, AXDescription=desc,
@@ -766,6 +766,10 @@ class SendTest(unittest.TestCase):
             def focus(self, node):
                 return True
 
+            def to_front(self):
+                calls.append("front")
+                state["front"] = True
+
             def set_value(self, node, text):
                 calls.append("set %r" % text)
                 node["AXValue"] = text
@@ -773,9 +777,7 @@ class SendTest(unittest.TestCase):
 
             def key(self, pid, code, command=False):
                 calls.append("key %d" % code)
-                if state["drops"]:
-                    state["drops"] -= 1
-                elif code == 51 and composer["AXValue"]:
+                if code == 51 and (state["front"] or not back_lost) and composer["AXValue"]:
                     composer["AXValue"] = composer["AXValue"][:-2 if garble else -1]
                     if takes_text:
                         state["model"] = composer["AXValue"]
@@ -802,6 +804,8 @@ class SendTest(unittest.TestCase):
 
         def fake_run(cmd, *args, **kw):
             if cmd[0] == "/usr/bin/open":
+                if cmd[1:] == ["-b", "net.whatsapp.WhatsApp"] and hasattr(ax, "to_front"):
+                    ax.to_front()
                 return subprocess.CompletedProcess(cmd, 0)
             return real_run(cmd, *args, **kw)
         wa.UI_WAIT, wa.SETTLE_WAIT, wa.READBACK_WAIT = 1, 0.2, 0.3
@@ -890,11 +894,12 @@ class SendTest(unittest.TestCase):
         self.assertEqual(e.exception.code, 3)
         self.assertEqual(calls, [])
 
-    def test_a_lost_delete_is_pressed_again_only_while_the_space_waits(self):
+    def test_a_lost_delete_is_pressed_again_then_with_whatsapp_in_front(self):
         wa = load_wa()
-        ax, calls, composer = self.group_window(wa, drops=2)
+        ax, calls, composer = self.group_window(wa, back_lost=True)
         self.open_group(wa, ax, "hi all")
-        self.assertEqual(calls, ["press row", "set 'hi all '", "key 51", "key 51", "key 51"])
+        self.assertEqual(calls, ["press row", "set 'hi all '", "key 51", "key 51", "front",
+                                 "key 51"])
         self.assertEqual(composer["AXValue"], "hi all")
 
     def test_group_send_stops_before_typing_when_the_chat_is_not_right(self):

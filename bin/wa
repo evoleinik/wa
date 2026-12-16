@@ -802,18 +802,28 @@ def send_button(ax, pid):
     return found[0] if len(found) == 1 else None
 
 
+def to_front():
+    """Bring WhatsApp to the front. Some days it drops keys posted while it is behind."""
+    subprocess.run(["/usr/bin/open", "-b", "net.whatsapp.WhatsApp"], capture_output=True)
+    time.sleep(0.7)
+
+
 def fill(ax, el, pid, text):
     """Put text in a text field so WhatsApp takes it too.
 
     WhatsApp ignores text set through Accessibility until a key press edits it. So wa sets
     the text plus a space and presses Delete in WhatsApp only. WhatsApp sometimes drops
-    that key, so wa presses again, but only while the extra space is still there.
+    that key while it is in the background, so wa presses again, but only while the extra
+    space is still there. After two lost presses it brings WhatsApp to the front first.
     """
     ax.set_value(el, text + " ")
-    for _ in range(5):
+    for tries in range(5):
         time.sleep(0.5)
         if ax.get(el, "AXValue") != text + " ":
             break
+        if tries == 2:
+            to_front()
+            ax.focus(el)
         ax.key(pid, 51)  # kVK_Delete
     time.sleep(0.5)
 
@@ -940,8 +950,7 @@ def press_send(target, text, after_pk):
 
     def via_return(front):
         if front:
-            subprocess.run(["/usr/bin/open", "-b", "net.whatsapp.WhatsApp"], capture_output=True)
-            time.sleep(0.7)
+            to_front()
         found = find_composer(ax, pid, text)[0]
         if not found:
             return False

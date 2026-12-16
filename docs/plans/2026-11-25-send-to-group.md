@@ -128,6 +128,11 @@ Worked:
 - After a row press, the header's `AXDescription` is the group name, its `AXValue`
   lists the members, and the composer has focus.
 
+- Later the same day every key posted to WhatsApp in the background was lost, in
+  every chat, with the display awake and no secure input. With WhatsApp in front,
+  Delete worked at once. So wa brings WhatsApp to the front after two lost presses,
+  as its last Return try already did.
+
 Still failing:
 - Cmd+V posted to the process, and Edit > Paste pressed through Accessibility.
 - The search field is still an `AXStaticText`.
@@ -145,7 +150,8 @@ B, with Delete in place of paste. For a group, wa:
    skips this when the group is already open.
 2. Presses it, and checks the header names the group.
 3. Stops if the message box holds a draft.
-4. Sets the text plus a space, and presses Delete until the space is gone.
+4. Sets the text plus a space, and presses Delete until the space is gone. After two
+   lost presses it brings WhatsApp to the front.
 5. Checks the box holds exactly the text and Send appeared. If not, it empties the box
    and stops with nothing sent.
 6. Sends as for a person. Read-back must find the message in the group's JID.
@@ -162,6 +168,9 @@ chat list holds only chats.
    Answer, 2026-12-16: not needed. The Delete method works on 27.1.
 2. (Proof) Which group takes the first live send? A test group with only you shows no
    one a test message. Default: the next real message you approve for a group.
+   Answer (2026-12-16): a new test group with Eugene and one other person. The first
+   try sent nothing, because WhatsApp dropped Delete in the background. After the
+   front fallback, one approved test text went out and read-back confirmed it.
 
 ## Review notes (2026-11-25, automated security review)
 

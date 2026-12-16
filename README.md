@@ -205,7 +205,8 @@ wa send 'Alice Smith' --text 'On my way' --yes     # a direct chat you already h
   so it never types over a draft. No URL opens a group, and WhatsApp ignores text set
   through Accessibility until a key press edits it.
   So wa sets your text plus one space, presses Delete in WhatsApp only, and checks the
-  Send button appeared. Then it sends and confirms as for a person, and read-back must
+  Send button appeared. If WhatsApp drops that key while it is behind other windows, wa
+  brings WhatsApp to the front and presses again. Then it sends and confirms as for a person, and read-back must
   find the message in that group. [The decision doc](docs/plans/2026-11-25-send-to-group.md)
   has the live probes.
 - Without `--yes` it sends nothing. It prints the recipient and text, and the command to
