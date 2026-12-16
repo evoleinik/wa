@@ -278,6 +278,9 @@ python3 tests/test_wa.py
 On macOS they also compile `launcher/wa-launch.c` and check that it refuses unsafe setups.
 Its full run needs passwordless `sudo`, which CI has.
 
+This repo is public. Code, tests, docs and commits use made-up names and numbers only,
+like "Team Lunch" and +1 202 555 0100. A test fails on any other phone number.
+
 ## License
 
 MIT. Not affiliated with WhatsApp or Meta.

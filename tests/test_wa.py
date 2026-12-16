@@ -9,6 +9,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
 import sqlite3
@@ -1146,6 +1147,32 @@ class LauncherTest(unittest.TestCase):
             self.assertIn("refusing to run", p.stderr)
         finally:
             subprocess.run(["sudo", "rm", "-rf", folder], check=True)
+
+
+class MadeUpNumbersTest(unittest.TestCase):
+    """The repo is public, so every phone number in it must be obviously made up."""
+
+    # +1 NPA 555-01xx numbers are reserved for fiction; 66 and one repeated digit are fixtures.
+    MADE_UP = re.compile(r"1?\d{3}55501\d\d|66(\d)\1*")
+    NUMBER = re.compile(r"(?<![\w+])[+0]\d[\d ().-]{6,}\d|\d+(?=@s\.whatsapp\.net)")
+
+    def test_no_real_looking_numbers(self):
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        paths = [os.path.join(root, "README.md")]
+        for top in ("bin", "docs", "launcher", "skills", "tests", ".claude-plugin"):
+            for folder, _, files in os.walk(os.path.join(root, top)):
+                paths += [os.path.join(folder, name) for name in files]
+        found = []
+        for path in paths:
+            with open(path, "rb") as f:
+                data = f.read()
+            if b"\0" in data:  # a compiled file
+                continue
+            for m in self.NUMBER.finditer(data.decode("utf-8", "replace")):
+                if not self.MADE_UP.fullmatch(re.sub(r"\D", "", m.group()).lstrip("0")):
+                    found.append("%s: %s" % (os.path.relpath(path, root), m.group()))
+        self.assertEqual(found, [], "use a made-up number like +1 202 555 0100")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
